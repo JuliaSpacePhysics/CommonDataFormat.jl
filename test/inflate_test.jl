@@ -169,4 +169,23 @@ end
             @test try inflate(c, length(d)) == d catch e; e isa InflateError end
         end
     end
+
+    @testset "crc32" begin
+        crc(x, o, n) = GC.@preserve x CommonDataFormat.Inflate.crc32(pointer(x) + o, n)
+        @test crc(UInt8[], 0, 0) == 0x00000000
+        @test crc(Vector{UInt8}("123456789"), 0, 9) == 0xcbf43926
+        function bitwise(x)
+            c = 0xffffffff
+            for b in x
+                c ⊻= b
+                for _ in 1:8
+                    c = c & 0x1 != 0 ? (c >> 1) ⊻ 0xedb88320 : c >> 1
+                end
+            end
+            return ~c
+        end
+        # serial and lane paths, lane merge, unaligned starts, 1-7 byte tails
+        x = rand(UInt8, 5000)
+        @test all(crc(x, o, n) == bitwise(view(x, (o + 1):(o + n))) for n in [0:9; 250:270; 4093:4099], o in (0, 3))
+    end
 end

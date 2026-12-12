@@ -4,8 +4,6 @@
 # Table layout and fast-loop structure follow libdeflate.
 module Inflate
 
-using libdeflate_jll: libdeflate
-
 export InflateError, gzip_decompress!
 
 struct InflateError <: Exception
@@ -605,7 +603,101 @@ function inflate!(ss::NTuple{N,Stream}) where {N}
     end
 end
 
-crc32(p::Ptr{UInt8}, n::Integer) = ccall((:libdeflate_crc32, libdeflate), UInt32, (UInt32, Ptr{UInt8}, Csize_t), 0, p, n)
+# Portable CRC-32 (IEEE 802.3, reflected polynomial 0xedb88320) Slice-by-8: CRC32_TABLE[256k + b + 1] advances byte
+# value `b` at position `k` of an 8-byte word. One stream is latency-bound on its table loads;
+# `CRC32_LANES` independent lanes overlap them, then merge as crc(A‖B) = crc(A)·x^(8|B|) ⊻ crc(B)
+# (B's lane starting from a zero register).
+const CRC32_POLY = 0xedb88320
+const CRC32_LANES = 4
+
+const CRC32_TABLE = let t = Matrix{UInt32}(undef, 256, 8)
+    for b in 0:255
+        c = UInt32(b)
+        for _ in 1:8
+            c = ifelse(c & 0x1 != 0, (c >> 1) ⊻ CRC32_POLY, c >> 1)
+        end
+        t[b + 1, 8] = c
+    end
+    for k in 7:-1:1, b in 1:256
+        c = t[b, k + 1]
+        t[b, k] = (c >> 8) ⊻ t[(c & 0xff) + 1, 8]
+    end
+    vec(t)
+end
+
+@inline function crc32_word(c::UInt32, p::Ptr{UInt8})
+    t = CRC32_TABLE
+    w = ltoh(unsafe_load(Ptr{UInt64}(p))) ⊻ UInt64(c)
+    return @inbounds t[(w & 0xff) + 1] ⊻ t[((w >> 8) & 0xff) + 257] ⊻
+        t[((w >> 16) & 0xff) + 513] ⊻ t[((w >> 24) & 0xff) + 769] ⊻
+        t[((w >> 32) & 0xff) + 1025] ⊻ t[((w >> 40) & 0xff) + 1281] ⊻
+        t[((w >> 48) & 0xff) + 1537] ⊻ t[(w >> 56) + 1793]
+end
+
+function crc32_serial(c::UInt32, p::Ptr{UInt8}, n::Int)
+    i = 0
+    while i + 8 <= n
+        c = crc32_word(c, p + i)
+        i += 8
+    end
+    while i < n
+        i += 1
+        c = (c >> 8) ⊻ @inbounds CRC32_TABLE[((c ⊻ unsafe_load(p, i)) & 0xff) + 1793]
+    end
+    return c
+end
+
+# a·b mod P over GF(2), reflected
+function crc32_mulmod(a::UInt32, b::UInt32)
+    m = 0x80000000
+    r = 0x00000000
+    while true
+        if a & m != 0
+            r ⊻= b
+            a & (m - 0x1) == 0 && return r
+        end
+        m >>= 1
+        b = ifelse(b & 0x1 != 0, (b >> 1) ⊻ CRC32_POLY, b >> 1)
+    end
+end
+
+# CRC32_X2N[k] = x^(2^(k-1)) mod P
+const CRC32_X2N = let t = Vector{UInt32}(undef, 32), p = 0x40000000
+    for k in 1:32
+        t[k] = p
+        p = crc32_mulmod(p, p)
+    end
+    t
+end
+
+# x^(8n) mod P
+function crc32_x8n(n::Int)
+    r = 0x80000000
+    k = 4
+    while n != 0
+        n & 1 != 0 && (r = crc32_mulmod(CRC32_X2N[k], r))
+        n >>= 1
+        k = k % 32 + 1
+    end
+    return r
+end
+
+@inline crc32_lanes(cs::NTuple{K,UInt32}, p::Ptr{UInt8}, lane::Int) where {K} =
+    ntuple(k -> crc32_word(cs[k], p + (k - 1) * lane), Val(K))
+
+function crc32(p::Ptr{UInt8}, n::Integer)::UInt32
+    len = Int(n)
+    lane = (len ÷ CRC32_LANES) & ~7
+    lane < 64 && return ~crc32_serial(0xffffffff, p, len)
+    cs = ntuple(k -> k == 1 ? 0xffffffff : 0x00000000, Val(CRC32_LANES))
+    for i in 0:8:(lane - 1)
+        cs = crc32_lanes(cs, p + i, lane)
+    end
+    shift = crc32_x8n(lane)
+    c = foldl((c, ck) -> crc32_mulmod(shift, c) ⊻ ck, Base.tail(cs); init = cs[1])
+    rest = CRC32_LANES * lane
+    return ~crc32_serial(c, p + rest, len - rest)
+end
 
 # Returns the deflate payload start; header CRC16 (FHCRC) is skipped, not verified.
 function gzip_header(p::Ptr{UInt8}, n::Int)
