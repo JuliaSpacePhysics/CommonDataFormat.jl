@@ -1,16 +1,39 @@
+# One AEDR entry: a CDF_CHAR/UCHAR string or a numeric vector.
+const AttribEntry = Union{String, Vector}
+const GlobalAttribValue = Union{Vector{String}, Vector{AttribEntry}}
+
+function _ordered_offsets(buffer::Vector{UInt8}, head, ::Type{RecordSizeType}) where {RecordSizeType}
+    offs = collect(OffsetsIterator{RecordSizeType}(buffer, head))
+    if length(offs) > 1
+        num(o) = aedr_num(buffer, o, RecordSizeType)
+        issorted(offs; by = num) || sort!(offs; by = num)
+    end
+    return offs
+end
+
+function _load_aedr_char(buffer::Vector{UInt8}, offset, ::Type{RecordSizeType}) where {RecordSizeType}
+    _, n, pos = aedr_value(buffer, offset, RecordSizeType)
+    return load_char_data(buffer, pos, n)
+end
+
 # Load all attribute entries for a given attribute from its AEDRs: rEntries, then zEntries.
 # Writers may chain AEDRs out of entry-number order, so each chain is ordered by entry number.
-@inline function load_attribute_entries(buffer::Vector{UInt8}, adr, ::Type{RecordSizeType}, needs_byte_swap) where {RecordSizeType}
-    function load(head)
-        offsets = OffsetsIterator{RecordSizeType}(buffer, head)
-        entries = map(offset -> load_aedr_data(buffer, offset, RecordSizeType, needs_byte_swap), offsets)
-        nums = Iterators.map(offset -> aedr_num(buffer, offset, RecordSizeType), offsets)
-        length(entries) < 2 || issorted(nums) || permute!(entries, sortperm(collect(nums)))
-        return entries
+function load_attribute_entries(buffer::Vector{UInt8}, adr, ::Type{RecordSizeType}, needs_byte_swap) where {RecordSizeType}
+    offs = if adr.AzEDRhead == 0
+        _ordered_offsets(buffer, adr.AgrEDRhead, RecordSizeType)
+    elseif adr.AgrEDRhead == 0
+        _ordered_offsets(buffer, adr.AzEDRhead, RecordSizeType)
+    else
+        append!(
+            _ordered_offsets(buffer, adr.AgrEDRhead, RecordSizeType),
+            _ordered_offsets(buffer, adr.AzEDRhead, RecordSizeType),
+        )
     end
-    adr.AzEDRhead == 0 && return load(adr.AgrEDRhead)
-    adr.AgrEDRhead == 0 && return load(adr.AzEDRhead)
-    return vcat(load(adr.AgrEDRhead), load(adr.AzEDRhead))
+    is_char(o) = (dt = first(aedr_value(buffer, o, RecordSizeType)); dt == CDF_CHAR || dt == CDF_UCHAR)
+    if all(is_char, offs)
+        return String[_load_aedr_char(buffer, o, RecordSizeType) for o in offs]
+    end
+    return AttribEntry[load_aedr_data(buffer, o, RecordSizeType, needs_byte_swap) for o in offs]
 end
 
 """
@@ -29,8 +52,8 @@ struct LazyAttrib{CDF, N, V} <: AbstractDict{String, V}
     zvar::Bool
 end
 
-LazyAttrib(cdf) = LazyAttrib{typeof(cdf), Nothing, Vector}(cdf, nothing, false)
-LazyAttrib(cdf, varnum::Integer, zvar::Bool) = LazyAttrib{typeof(cdf), typeof(varnum), Union{String, Vector}}(cdf, varnum, zvar)
+LazyAttrib(cdf) = LazyAttrib{typeof(cdf), Nothing, GlobalAttribValue}(cdf, nothing, false)
+LazyAttrib(cdf, varnum::Integer, zvar::Bool) = LazyAttrib{typeof(cdf), typeof(varnum), AttribEntry}(cdf, varnum, zvar)
 
 @inline _in_scope(la::LazyAttrib, buffer, offset, ::Type{RecordSizeType}) where {RecordSizeType} = is_global(buffer, offset, RecordSizeType) == isnothing(la.varnum)
 

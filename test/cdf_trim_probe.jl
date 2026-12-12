@@ -6,6 +6,8 @@ function (@main)(args::Vector{String})
     ok = ds.version == (3, 9, 0) &&
          ds.majority == CDF.Row &&
          ds.compression == CDF.NoCompression &&
-         length(keys(ds)) > 0
+         length(keys(ds)) > 0 &&
+         sum(p -> length(p.second), ds.attrib) == 10 &&
+         ds.attrib["attr"] == ["a cdf text attribute"]
     return ok ? 0 : 1
 end

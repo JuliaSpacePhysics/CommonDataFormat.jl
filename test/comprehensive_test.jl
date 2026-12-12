@@ -172,6 +172,9 @@ const EXPECTED_GLOBAL_ATTRIBUTES = Dict{String, Any}(
         @test attribs[attr_name] == expected_value
     end
     @test first.(collect(attribs)) == CDF.attribnames(ds)
+    d = Dict(attribs)
+    @test d["attr"] isa Vector{String}
+    @test d["attr_float"] isa Vector{Union{String, Vector}}
 end
 
 @testset "LazyAttrib haskey key types" begin
