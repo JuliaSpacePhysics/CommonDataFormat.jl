@@ -32,10 +32,9 @@ end
 
 function load_aedr_data(buffer::Vector{UInt8}, offset, ::Type{RecordSizeType}, needs_byte_swap) where {RecordSizeType}
     datatype, NumElems, pos = aedr_value(buffer, offset, RecordSizeType)
-    return if datatype in (CDF_CHAR, CDF_UCHAR)
-        load_char_data(buffer, pos, NumElems)
-    else
-        load_attribute_data(julia_type(datatype), buffer, pos, NumElems, needs_byte_swap)
+    return with_eltype(datatype) do T
+        T === String ? load_char_data(buffer, pos, NumElems) :
+            load_attribute_data(T, buffer, pos, NumElems, needs_byte_swap)
     end
 end
 

@@ -52,8 +52,12 @@ const CODE_TYPE_PAIRS = (
     (51, String), (52, String),
 )
 
-const type_map = Dict{CDFDataType, Type}(CDFDataType(c) => T for (c, T) in CODE_TYPE_PAIRS)
+# `f(T)` with `T` the eltype of CDF type `code`. Unrolled into one branch per pair so no dynamic dispatch
+@eval @inline with_eltype(f, code) = Base.Cartesian.@nif(
+    $(length(CODE_TYPE_PAIRS) + 1),
+    d -> code == CODE_TYPE_PAIRS[d][1],
+    d -> f(CODE_TYPE_PAIRS[d][2]),
+    d -> throw(ArgumentError("unsupported CDF data type $code"))
+)
 
-julia_type(cdf_type) = type_map[CDFDataType(cdf_type)]
-
-type_size(code) = (T = julia_type(code); T === String ? 1 : sizeof(T))
+type_size(code) = with_eltype(T -> T === String ? 1 : sizeof(T), code)
