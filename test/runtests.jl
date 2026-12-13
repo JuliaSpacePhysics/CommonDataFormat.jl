@@ -58,7 +58,7 @@ function gzip_dataset(spans)
         append!(buffer, zeros(UInt8, 16), reinterpret(UInt8, [hton(Int64(length(gz)))]), gz)
     end
     template = CDFDataset(data_path("a_cdf.cdf"))
-    ds = CDFDataset("", template.cdr, template.gdr, CDF.CDFBuffer{Int64}(buffer), true, CDF.NoCompression, -1, CDF.RecordIndex(), ReentrantLock())
+    ds = CDFDataset("", template.cdr, template.gdr, CDF.CDFBuffer{Int64}(buffer), false, CDF.NoCompression, -1, CDF.RecordIndex(), ReentrantLock())
     return ds, entries
 end
 
@@ -131,19 +131,30 @@ end
 
 @testset "close" begin
     ds = CDFDataset(data_path("a_cdf.cdf"))
-    v = ds["var"][:]
-    @test isnothing(close(ds))
-    cds = CDFDataset(data_path("a_compressed_cdf.cdf"))
-    @test cds["var"][:] == v # compressed data lives in memory; close is a no-op
-    @test isnothing(close(cds))
-    @test cds["var"][:] == v
-    # the caller's bytes may be an mmap or carry finalizers of its own
-    for file in ("a_cdf.cdf", "a_compressed_cdf.cdf")
-        bytes = read(data_path(file))
-        finalized = Ref(false)
-        finalizer(_ -> (finalized[] = true), bytes)
-        close(CDFDataset(bytes))
-        @test !finalized[]
+    var = ds["var"]
+    v = var[:]
+    close(ds)
+    close(ds) # idempotent
+    @test_throws ArgumentError var[:]
+    # lsof lists mapped files on Linux and macOS; a unique path avoids matching other fixtures.
+    if !isnothing(Sys.which("lsof"))
+        mktempdir() do dir
+            path = joinpath(realpath(dir), "mapped.cdf")
+            mapped() = occursin(path, read(`lsof -p $(getpid())`, String))
+            cp(data_path("a_cdf.cdf"), path)
+            file = CDFDataset(path)
+            close(CDFDataset(parent(file))) # caller-provided bytes are borrowed, never unmapped
+            @test mapped()
+            close(file)
+            @test !mapped()
+            cp(data_path("a_compressed_cdf.cdf"), path; force = true)
+            compressed = CDFDataset(path)
+            @test !mapped()
+            @test compressed["var"][:] == v
+            write(path, "invalid")
+            @test_throws ArgumentError CDFDataset(path)
+            @test !mapped()
+        end
     end
 end
 
