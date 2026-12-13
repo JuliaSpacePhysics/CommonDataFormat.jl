@@ -184,8 +184,9 @@ end
             end
             return ~c
         end
-        # serial and lane paths, lane merge, unaligned starts, 1-7 byte tails
+        # serial and lane paths (both native dispatch and portable), lane merge, unaligned starts, 1-7 byte tails
+        crc_port(x, o, n) = GC.@preserve x CommonDataFormat.Inflate.crc32_portable(pointer(x) + o, n)
         x = rand(UInt8, 5000)
-        @test all(crc(x, o, n) == bitwise(view(x, (o + 1):(o + n))) for n in [0:9; 250:270; 4093:4099], o in (0, 3))
+        @test all(crc(x, o, n) == crc_port(x, o, n) == bitwise(view(x, (o + 1):(o + n))) for n in [0:9; 250:270; 4093:4099], o in (0, 3))
     end
 end

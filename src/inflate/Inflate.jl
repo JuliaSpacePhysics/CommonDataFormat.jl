@@ -625,24 +625,33 @@ const CRC32_TABLE = let t = Matrix{UInt32}(undef, 256, 8)
     vec(t)
 end
 
-@inline function crc32_word(c::UInt32, p::Ptr{UInt8})
-    t = CRC32_TABLE
+@inline function crc32_word(c::UInt32, p::Ptr{UInt8}, ts::NTuple{8,Ptr{UInt32}})
     w = ltoh(unsafe_load(Ptr{UInt64}(p))) ⊻ UInt64(c)
-    return @inbounds t[(w & 0xff) + 1] ⊻ t[((w >> 8) & 0xff) + 257] ⊻
-        t[((w >> 16) & 0xff) + 513] ⊻ t[((w >> 24) & 0xff) + 769] ⊻
-        t[((w >> 32) & 0xff) + 1025] ⊻ t[((w >> 40) & 0xff) + 1281] ⊻
-        t[((w >> 48) & 0xff) + 1537] ⊻ t[(w >> 56) + 1793]
+    return unsafe_load(ts[1], (w & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[2], ((w >> 8) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[3], ((w >> 16) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[4], ((w >> 24) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[5], ((w >> 32) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[6], ((w >> 40) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[7], ((w >> 48) & 0xff) % Int + 1) ⊻
+        unsafe_load(ts[8], (w >> 56) % Int + 1)
 end
+
+@inline crc32_slice_ptrs(base::Ptr{UInt32}) = ntuple(j -> base + (j - 1) * 1024, Val(8))
 
 function crc32_serial(c::UInt32, p::Ptr{UInt8}, n::Int)
     i = 0
-    while i + 8 <= n
-        c = crc32_word(c, p + i)
-        i += 8
-    end
-    while i < n
-        i += 1
-        c = (c >> 8) ⊻ @inbounds CRC32_TABLE[((c ⊻ unsafe_load(p, i)) & 0xff) + 1793]
+    GC.@preserve CRC32_TABLE begin
+        ts = crc32_slice_ptrs(pointer(CRC32_TABLE))
+        while i + 8 <= n
+            c = crc32_word(c, p + i, ts)
+            i += 8
+        end
+        t7 = ts[8]
+        while i < n
+            i += 1
+            c = (c >> 8) ⊻ unsafe_load(t7, ((c ⊻ unsafe_load(p, i)) & 0xff) % Int + 1)
+        end
     end
     return c
 end
@@ -682,21 +691,69 @@ function crc32_x8n(n::Int)
     return r
 end
 
-@inline crc32_lanes(cs::NTuple{K,UInt32}, p::Ptr{UInt8}, lane::Int) where {K} =
-    ntuple(k -> crc32_word(cs[k], p + (k - 1) * lane), Val(K))
+@inline crc32_lanes_step(cs::NTuple{K,UInt32}, p::Ptr{UInt8}, lane::Int, ts::NTuple{8,Ptr{UInt32}}) where {K} =
+    ntuple(k -> crc32_word(cs[k], p + (k - 1) * lane, ts), Val(K))
+
+function crc32_lanes_portable(p::Ptr{UInt8}, lane::Int)
+    cs = ntuple(k -> k == 1 ? 0xffffffff : 0x00000000, Val(CRC32_LANES))
+    GC.@preserve CRC32_TABLE begin
+        ts = crc32_slice_ptrs(pointer(CRC32_TABLE))
+        for i in 0:8:(lane - 1)
+            cs = crc32_lanes_step(cs, p + i, lane, ts)
+        end
+    end
+    return cs
+end
+
+# Inline asm with `.arch_extension crc` (not `@llvm.aarch64.crc32x`) so AOT generic-target
+# builds (e.g. `juliac --trim`) compile and inline cleanly; guarded at runtime by `has_arm_crc32()`.
+@static if Sys.ARCH === :aarch64
+    @inline crc32x(c::UInt32, w::UInt64) = Base.llvmcall(
+        ("""define i32 @entry(i32 %0, i64 %1) #0 {
+                %r = call i32 asm ".arch_extension crc\\0Acrc32x \${0:w}, \${1:w}, \$2", "=r,r,r"(i32 %0, i64 %1)
+                ret i32 %r
+            }
+            attributes #0 = { alwaysinline nounwind readnone }""",
+         "entry"),
+        UInt32, Tuple{UInt32,UInt64}, c, w)
+
+    @inline crc32_lanes_step_arm64(cs::NTuple{K,UInt32}, p::Ptr{UInt8}, lane::Int) where {K} =
+        ntuple(k -> crc32x(cs[k], ltoh(unsafe_load(Ptr{UInt64}(p + (k - 1) * lane)))), Val(K))
+
+    @noinline function crc32_lanes_arm64(p::Ptr{UInt8}, lane::Int)
+        cs = ntuple(k -> k == 1 ? 0xffffffff : 0x00000000, Val(CRC32_LANES))
+        for i in 0:8:(lane - 1)
+            cs = crc32_lanes_step_arm64(cs, p + i, lane)
+        end
+        return cs
+    end
+
+    @inline has_arm_crc32() =
+        Base.BinaryPlatforms.CPUID.test_cpu_feature(Base.BinaryPlatforms.CPUID.JL_AArch64_crc)
+end
+
+function crc32_merge(cs::NTuple{K,UInt32}, p::Ptr{UInt8}, lane::Int, len::Int)::UInt32 where {K}
+    shift = crc32_x8n(lane)
+    c = foldl((c, ck) -> crc32_mulmod(shift, c) ⊻ ck, Base.tail(cs); init = cs[1])
+    rest = K * lane
+    return ~crc32_serial(c, p + rest, len - rest)
+end
+
+function crc32_portable(p::Ptr{UInt8}, n::Integer)::UInt32
+    len = Int(n)
+    lane = (len ÷ CRC32_LANES) & ~7
+    lane < 64 && return ~crc32_serial(0xffffffff, p, len)
+    return crc32_merge(crc32_lanes_portable(p, lane), p, lane, len)
+end
 
 function crc32(p::Ptr{UInt8}, n::Integer)::UInt32
     len = Int(n)
     lane = (len ÷ CRC32_LANES) & ~7
     lane < 64 && return ~crc32_serial(0xffffffff, p, len)
-    cs = ntuple(k -> k == 1 ? 0xffffffff : 0x00000000, Val(CRC32_LANES))
-    for i in 0:8:(lane - 1)
-        cs = crc32_lanes(cs, p + i, lane)
+    @static if Sys.ARCH === :aarch64
+        has_arm_crc32() && return crc32_merge(crc32_lanes_arm64(p, lane), p, lane, len)
     end
-    shift = crc32_x8n(lane)
-    c = foldl((c, ck) -> crc32_mulmod(shift, c) ⊻ ck, Base.tail(cs); init = cs[1])
-    rest = CRC32_LANES * lane
-    return ~crc32_serial(c, p + rest, len - rest)
+    return crc32_merge(crc32_lanes_portable(p, lane), p, lane, len)
 end
 
 # Returns the deflate payload start; header CRC16 (FHCRC) is skipped, not verified.
