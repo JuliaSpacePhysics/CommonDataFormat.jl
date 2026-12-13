@@ -267,7 +267,7 @@ function _read_records!(sink::RecordSink, ds::CDFDataset, entries::Vector{VVREnt
     start_idx = searchsortedfirst(entries, rec_first; by = _entry_last)
     end_idx = searchsortedlast(entries, rec_last; by = _entry_first)
     n = end_idx - start_idx + 1
-    threaded = compression != NoCompression && (rec_last - rec_first + 1) * sink.record_bytes >= 1 << 20
+    threaded = nthreads() > 1 && compression != NoCompression && (rec_last - rec_first + 1) * sink.record_bytes >= 1 << 20
     # Gzip entries decode up to 4 at once per task (faster per entry); with few entries,
     # smaller groups keep every thread busy.
     step = compression != GzipCompression ? 1 : threaded ? clamp(n ÷ nthreads(), 2, 4) : 4
