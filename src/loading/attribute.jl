@@ -66,7 +66,7 @@ function _entry_offset(buf, adr, varnum, zvar)
 end
 
 # A global attribute holds all its entries; a variable attribute may have no entry for `varnum`.
-@inline function _entries(la::LazyAttrib, buf, adr)
+function _entries(la::LazyAttrib, buf, adr)
     needs_byte_swap = is_big_endian_encoding(la.cdf)
     isnothing(la.varnum) && return load_attribute_entries(buf, adr, needs_byte_swap)
     offset = _entry_offset(buf, adr, la.varnum, la.zvar)
@@ -87,28 +87,25 @@ function fillval_bytes(vdr, cdf::CDFDataset, esz)
     return nothing
 end
 
-# First in-scope ADR from `offset` (named `name`, if given) with entries or nothing
-@inline function _find_adr(la::LazyAttrib, offset::Int, name = nothing)
+function _find_adr(la::LazyAttrib, offset::Int, name = nothing)
     buf = CDFBuffer(la.cdf)
     while offset != 0
         if _in_scope(la, buf, offset) &&
                 (isnothing(name) || name_equals(buf, _adr_name_pos(buf, offset), name))
             adr = ADR(buf, offset)
-            found = _entries(la, buf, adr)
-            isnothing(found) || return (adr, found)
-            isnothing(name) || return nothing # names are unique
+            value = _entries(la, buf, adr)
+            isnothing(name) || return value
+            if !isnothing(value)
+                entry = Pair{String, valtype(la)}(adr_name(buf, adr), value)
+                return entry, Int(adr.ADRnext)
+            end
         end
         offset = next_record_offset(buf, offset)
     end
     return nothing
 end
 
-function Base.iterate(la::LazyAttrib, offset::Int = Int(la.cdf.gdr.ADRhead))
-    r = _find_adr(la, offset)
-    isnothing(r) && return nothing
-    adr, found = r
-    return (Pair{String, valtype(la)}(adr_name(CDFBuffer(la.cdf), adr), found), Int(adr.ADRnext))
-end
+Base.iterate(la::LazyAttrib, offset::Int = Int(la.cdf.gdr.ADRhead)) = _find_adr(la, offset)
 
 Base.IteratorSize(::Type{<:LazyAttrib{<:Any, <:Integer}}) = Base.SizeUnknown()
 function Base.length(la::LazyAttrib)
@@ -118,19 +115,19 @@ function Base.length(la::LazyAttrib)
 end
 
 function Base.getindex(la::LazyAttrib, name::AbstractString)
-    at = get(la, name, nothing)
+    at = get(la, name)
     isnothing(at) && throw(KeyError(name))
     return at
 end
 
 function Base.get(la::LazyAttrib, name::AbstractString, default = nothing)
-    r = _find_adr(la, Int(la.cdf.gdr.ADRhead), String(name))
-    return isnothing(r) ? default : r[2]
+    value = _find_adr(la, Int(la.cdf.gdr.ADRhead), String(name))
+    return isnothing(value) ? default : value
 end
 
 Base.get(la::LazyAttrib, name, default = nothing) = default
 
-Base.haskey(la::LazyAttrib, name::AbstractString) = !isnothing(get(la, name, nothing))
+Base.haskey(la::LazyAttrib, name::AbstractString) = !isnothing(get(la, name))
 Base.haskey(la::LazyAttrib, name) = false
 
 function attribnames(cdf::CDFDataset; predicate = is_global)

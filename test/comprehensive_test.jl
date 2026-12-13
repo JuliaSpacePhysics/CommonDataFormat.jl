@@ -177,9 +177,10 @@ const EXPECTED_GLOBAL_ATTRIBUTES = Dict{String, Any}(
     @test d["attr_float"] isa Vector{Union{String, Vector}}
 end
 
-@testset "LazyAttrib haskey key types" begin
+@testset "Lazy attribute lookup" begin
     var = ds["var"]
     la = var.attrib
+    @test get(la, "DEPEND0", missing) == "epoch"
     @test haskey(la, "DEPEND0")        # String — present
     @test !haskey(la, "nonexistent")   # String — absent
     @test !haskey(la, :DEPEND0)        # non-String — false
