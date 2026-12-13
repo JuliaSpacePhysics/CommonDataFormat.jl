@@ -41,75 +41,88 @@ end
 
 const RecordIndex = Dict{Int,Tuple{Vector{VVREntry},CompressionType}}
 
-struct CDFDataset{RS}
-    filename::String
-    cdr::CDR{RS}
-    gdr::GDR{RS}
-    buffer::CDFBuffer{RS}
-    owned::Bool
-    compression::CompressionType
-    id::Int
-    record_index::RecordIndex
-    record_index_lock::ReentrantLock
+mutable struct CDFDataset{RS}
+    const filename::String
+    const cdr::CDR{RS}
+    const gdr::GDR{RS}
+    buffer::Union{Nothing, CDFBuffer{RS}}
+    const mapped::Bool
+    const compression::CompressionType
+    const id::Int
+    const record_index::RecordIndex
+    const record_index_lock::ReentrantLock
 end
 
 Base.parent(cdf::CDFDataset) = CDFBuffer(cdf).bytes
 GDR(cdf::CDFDataset) = getfield(cdf, :gdr)
 filename(cdf::CDFDataset) = getfield(cdf, :filename)
-CDFBuffer(cdf::CDFDataset) = getfield(cdf, :buffer)
 dataset_id(cdf::CDFDataset) = getfield(cdf, :id)
+
+function CDFBuffer(cdf::CDFDataset)
+    buf = getfield(cdf, :buffer)
+    isnothing(buf) && throw(ArgumentError("CDF dataset is closed"))
+    return buf
+end
+
+# Mmap attaches the unmap finalizer to the backing Memory since Julia 1.11.
+_unmap(bytes::Vector{UInt8}) = finalize(@static VERSION >= v"1.11-" ? bytes.ref.mem : bytes)
 
 """
     CDFDataset(filename)
+    CDFDataset(bytes::AbstractVector{UInt8})
 
-Load a CDF file and return a CDFDataset object.
-
-# Example
-```julia
-cdf = CDFDataset("data.cdf")
-```
+Open a CDF file, or wrap `bytes` without copying.
 """
 function CDFDataset(filename)
     fname = String(filename)::String
     # `open(f, name, mode) do` form: routes through varargs splatting (`_apply_iterate`) which `juliac --trim` can't resolve.
     io = open(fname, "r")
-    try
-        return _open(fname, Mmap.mmap(io), true)
+    bytes = try
+        Mmap.mmap(io)
     finally
         close(io)
+    end
+    return try
+        _open(fname, bytes, true)
+    catch
+        _unmap(bytes) # idempotent if decompression already unmapped it
+        rethrow()
     end
 end
 
 CDFDataset(bytes::AbstractVector{UInt8}) = _open("<memory>", convert(Vector{UInt8}, bytes), false)
 
-function _open(fname, buffer::Vector{UInt8}, owned::Bool)
+function _open(fname, buffer::Vector{UInt8}, mapped::Bool)
     magic_bytes = length(buffer) >= 4 ? read_be(buffer, 1, UInt32) : nothing
     magic_bytes in (0xCDF30001, 0xCDF26002, 0x0000FFFF) || throw(ArgumentError("not a CDF file: $fname"))
     try
-        return magic_bytes == 0xCDF30001 ? CDFDataset(fname, CDFBuffer{Int64}(buffer), owned) :
-            CDFDataset(fname, CDFBuffer{Int32}(buffer), owned)
+        return magic_bytes == 0xCDF30001 ? CDFDataset(fname, CDFBuffer{Int64}(buffer), mapped) :
+            CDFDataset(fname, CDFBuffer{Int32}(buffer), mapped)
     catch e
         e isa BoundsError || rethrow()
         throw(ArgumentError("truncated or corrupt CDF file: $fname"))
     end
 end
 
-function CDFDataset(fname, buf::CDFBuffer{RS}, owned) where {RS}
+function CDFDataset(fname, buf::CDFBuffer{RS}, mapped) where {RS}
     compression = NoCompression
     if is_compressed(read_be(buf.bytes, 5, UInt32))
         compressed = buf.bytes
         buf, compression = decompress_bytes(buf)
-        owned && finalize(compressed)
-        owned = true
+        mapped && _unmap(compressed)
+        mapped = false
     end
     cdr = CDR(buf, 8)
     gdr = GDR(buf, Int(cdr.gdr_offset))
-    return CDFDataset(fname, cdr, gdr, buf, owned, compression, Threads.atomic_add!(DATASET_IDS, 1), RecordIndex(), ReentrantLock())
+    return CDFDataset(fname, cdr, gdr, buf, mapped, compression, Threads.atomic_add!(DATASET_IDS, 1), RecordIndex(), ReentrantLock())
 end
 
 function Base.close(cdf::CDFDataset)
     evict_dataset!(BLOCK_CACHE, dataset_id(cdf))
-    getfield(cdf, :owned) && finalize(parent(cdf))
+    buf = cdf.buffer
+    isnothing(buf) && return
+    cdf.buffer = nothing
+    cdf.mapped && _unmap(buf.bytes)
     return
 end
 
