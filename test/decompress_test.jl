@@ -1,6 +1,6 @@
 # Variable-level (CVVR) decompression. No CDF writer in the ecosystem emits
 # RLE-compressed variables (cdflib/pycdf are gzip-only), so build CVVRs by hand.
-using CommonDataFormat: load_cvvr_data!, decompress_bytes!,
+using CommonDataFormat: CDFBuffer, load_cvvr_data!, decompress_bytes!,
     RLECompression, HuffmanCompression, NoCompression
 
 # CDF RLE: 0x00 followed by (run_length - 1); other bytes literal
@@ -30,7 +30,7 @@ function make_cvvr(payload)
     buf[9:12] .= reinterpret(UInt8, [hton(Int32(13))])
     buf[17:24] .= reinterpret(UInt8, [hton(Int64(length(payload)))])
     buf[25:end] .= payload
-    return buf
+    return CDFBuffer{Int64}(buf)
 end
 
 @testset "RLE compressed variable records" begin
@@ -40,7 +40,7 @@ end
     buf = make_cvvr(payload)
 
     dest = Vector{Float64}(undef, length(data))
-    GC.@preserve dest load_cvvr_data!(Ptr{UInt8}(pointer(dest)), buf, 0, sizeof(dest), Int64, RLECompression)
+    GC.@preserve dest load_cvvr_data!(Ptr{UInt8}(pointer(dest)), buf, 0, sizeof(dest), RLECompression)
     @test dest == data
 
     # long zero run crossing the 256-byte chunk limit
@@ -48,7 +48,7 @@ end
     data2[513] = 0x7f
     buf2 = make_cvvr(rle_compress(data2))
     dest2 = Vector{UInt8}(undef, 1000)
-    GC.@preserve dest2 load_cvvr_data!(pointer(dest2), buf2, 0, 1000, Int64, RLECompression)
+    GC.@preserve dest2 load_cvvr_data!(pointer(dest2), buf2, 0, 1000, RLECompression)
     @test dest2 == data2
 end
 

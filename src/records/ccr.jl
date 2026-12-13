@@ -6,12 +6,12 @@ struct CCR <: Record
     data_length::Int
 end
 
-@inline function CCR(buffer::Vector{UInt8}, offset, ::Type{RecordSizeType}) where {RecordSizeType}
-    record_end = offset + record_size(buffer, offset, RecordSizeType)
-    pos = check_record_type(10, buffer, offset, RecordSizeType)
-    cpr_offset, pos = read_be_i(buffer, pos, RecordSizeType)
-    uncompressed_size, pos = read_be_i(buffer, pos, RecordSizeType)
-    rfu_a, data_offset = read_be_i(buffer, pos, RInt32)
+@inline function CCR(buf::CDFBuffer{RS}, offset) where {RS}
+    record_end = offset + record_size(buf, offset)
+    pos = check_record_type(10, buf, offset)
+    cpr_offset, pos = read_be_i(buf.bytes, pos, RS)
+    uncompressed_size, pos = read_be_i(buf.bytes, pos, RS)
+    rfu_a, data_offset = read_be_i(buf.bytes, pos, RInt32)
     data_length = record_end - data_offset + 1
     @assert data_length > 0 "Invalid CCR data length"
     return CCR(UInt64(cpr_offset), UInt64(uncompressed_size), rfu_a, data_offset, data_length)

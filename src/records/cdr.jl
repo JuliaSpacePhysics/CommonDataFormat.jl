@@ -2,9 +2,9 @@
 CDF Descriptor Record (CDR) - the main file header record
 Contains version, encoding, format information, and pointer to GDR
 """
-struct CDR{FST} <: Record
+struct CDR{RS} <: Record
     # header::Header
-    gdr_offset::FST   # Can be UInt32 for v2, UInt64 for v3
+    gdr_offset::RS   # Int32 for v2, Int64 for v3
     version::Int32
     release::Int32
     encoding::Int32
@@ -20,8 +20,8 @@ end
 version(cdr::CDR; verbose = true) = verbose ? (cdr.version, cdr.release, cdr.increment) : cdr.version
 majority(cdr::CDR) = (cdr.flags & 0x01) != 0 ? Row : Column  # Row=0, Column=1
 
-@inline function CDR{FST}(buffer::Vector{UInt8}, offset) where {FST}
-    pos = check_record_type(1, buffer, offset, FST)
-    fields, pos = read_be_fields(buffer, pos, CDR{FST}, Val(1:9))
+@inline function CDR(buf::CDFBuffer{RS}, offset) where {RS}
+    pos = check_record_type(1, buf, offset)
+    fields, pos = read_be_fields(buf.bytes, pos, CDR{RS}, Val(1:9))
     return CDR(fields...)
 end

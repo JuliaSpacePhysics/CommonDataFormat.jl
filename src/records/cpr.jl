@@ -7,9 +7,9 @@ struct CPR <: Record
     # parameters::Tuple{Vararg{Int32}}
 end
 
-@inline function CPR(buffer::Vector{UInt8}, offset, ::Type{FieldSizeT}) where {FieldSizeT}
-    pos = check_record_type(11, buffer, offset, FieldSizeT)
-    fields, pos = read_be_fields(buffer, pos, CPR, Val(1:3))
-    # parameters = read_be(buffer, pos, parameter_count, Int32)
+@inline function CPR(buf::CDFBuffer, offset)
+    pos = check_record_type(11, buf, offset)
+    fields, pos = read_be_fields(buf.bytes, pos, CPR, Val(1:3))
+    # parameters = read_be(buf.bytes, pos, parameter_count, Int32)
     return CPR(fields...)
 end

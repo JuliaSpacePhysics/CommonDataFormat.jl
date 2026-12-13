@@ -62,17 +62,20 @@ end
 _utf8(s::String) = isvalid(s) ? s : String(map(Char, codeunits(s)))
 
 # Name fields are NUL-padded to a fixed width: 256 bytes in CDF v3, 64 in v2.
-_name_width(::Type{FST}) where {FST} = FST == Int64 ? 256 : 64
+_name_width(::CDFBuffer{Int64}) = 256
+_name_width(::CDFBuffer{Int32}) = 64
 
-function readname(buf::Vector{UInt8}, offset::Int, ::Type{FST}) where {FST}
-    w = _name_width(FST)
+function readname(buffer::CDFBuffer, offset::Int)
+    buf = buffer.bytes
+    w = _name_width(buffer)
     n = something(findfirst(iszero, @view buf[offset:(offset + w - 1)]), w + 1) - 1
     return GC.@preserve buf unsafe_string(pointer(buf, offset), n)
 end
 
-function name_equals(buf::Vector{UInt8}, offset::Int, name::String, ::Type{FST}) where {FST}
+function name_equals(buffer::CDFBuffer, offset::Int, name::String)
+    buf = buffer.bytes
     n = ncodeunits(name)
-    w = _name_width(FST)
+    w = _name_width(buffer)
     n <= w || return false
     (n == w || buf[offset + n] == 0x00) || return false
     return GC.@preserve buf name ccall(:memcmp, Cint, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), pointer(buf, offset), pointer(name), n) == 0

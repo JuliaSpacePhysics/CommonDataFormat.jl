@@ -2,12 +2,12 @@
 Global Descriptor Record (GDR) - contains global information about the CDF file
 Points to variable and attribute descriptor records
 """
-struct GDR{FS}
+struct GDR{RS}
     # header::Header
-    rVDRhead::FS    # Offset to first r-variable descriptor record
-    zVDRhead::FS    # Offset to first z-variable descriptor record
-    ADRhead::FS     # Offset to first attribute descriptor record
-    eof::FS          # End of file offset
+    rVDRhead::RS    # Offset to first r-variable descriptor record
+    zVDRhead::RS    # Offset to first z-variable descriptor record
+    ADRhead::RS     # Offset to first attribute descriptor record
+    eof::RS          # End of file offset
     NrVars::Int32      # Number of r-variables
     num_attr::Int32     # Number of attributes
     r_max_rec::Int32    # Maximum record number for r-variables
@@ -22,8 +22,8 @@ struct GDR{FS}
 end
 
 
-@inline function GDR{FST}(buffer::Vector{UInt8}, offset) where {FST}
-    pos = check_record_type(2, buffer, offset, FST)
-    fields, pos = read_be_fields(buffer, pos, GDR{FST}, Val(1:9))
+@inline function GDR(buf::CDFBuffer{RS}, offset) where {RS}
+    pos = check_record_type(2, buf, offset)
+    fields, pos = read_be_fields(buf.bytes, pos, GDR{RS}, Val(1:9))
     return GDR(fields..., pos)
 end

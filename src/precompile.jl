@@ -5,6 +5,7 @@ PrecompileTools.@setup_workload begin
         for file in files
             ds = CDFDataset(file)
             get(ds.attrib, "Logical_source", nothing)
+            ds[first(keys(ds))]
             for var in ds
                 isempty(var) && continue
                 Dict(var.attrib)

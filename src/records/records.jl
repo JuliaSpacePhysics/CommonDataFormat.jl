@@ -3,16 +3,16 @@
 # [CDF Internal Format Description](https://spdf.gsfc.nasa.gov/pub/software/cdf/doc/cdfifd.pdf)
 Base.iterate(r::Record, i = 1) = i > fieldcount(typeof(r)) ? nothing : (getfield(r, i), i + 1)
 
-# Every record starts with its size (FieldSizeT) then its type (Int32). The ADR, AEDR and
+# Every record starts with its size (RS) then its type (Int32). The ADR, AEDR and
 # VDR chains all store the next record's offset in the field right after that header.
-record_size(buffer, offset, ::Type{FieldSizeT}) where {FieldSizeT} = Int(read_be(buffer, offset + 1, FieldSizeT))
-get_record_type(buffer, offset, ::Type{FieldSizeT}) where {FieldSizeT} = read_be(buffer, offset + sizeof(FieldSizeT) + 1, Int32)
-_after_header(offset, ::Type{FieldSizeT}) where {FieldSizeT} = offset + sizeof(FieldSizeT) + 5
-next_record_offset(buffer, offset, ::Type{FieldSizeT}) where {FieldSizeT} = Int(read_be(buffer, _after_header(offset, FieldSizeT), FieldSizeT))
+record_size(buf::CDFBuffer{RS}, offset) where {RS} = Int(read_be(buf.bytes, offset + 1, RS))
+get_record_type(buf::CDFBuffer{RS}, offset) where {RS} = read_be(buf.bytes, offset + sizeof(RS) + 1, Int32)
+_after_header(::CDFBuffer{RS}, offset) where {RS} = offset + sizeof(RS) + 5
+next_record_offset(buf::CDFBuffer{RS}, offset) where {RS} = Int(read_be(buf.bytes, _after_header(buf, offset), RS))
 
-@inline function check_record_type(record_type::Integer, buffer, offset, ::Type{FieldSizeT}) where {FieldSizeT}
-    @assert get_record_type(buffer, offset, FieldSizeT) == record_type
-    return _after_header(offset, FieldSizeT)
+@inline function check_record_type(record_type::Integer, buf::CDFBuffer, offset)
+    @assert get_record_type(buf, offset) == record_type
+    return _after_header(buf, offset)
 end
 
 include("cdr.jl")

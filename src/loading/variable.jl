@@ -344,8 +344,8 @@ function _read_entries!(sink, scratch, ds, entries, i, j, rec_first, rec_last, c
 end
 
 # Whole compressed entries, each given with its position in the output records; several decode in lockstep (gzip only).
-function _decode_whole!(sink, scratch, ds::CDFDataset{RST}, jobs, compression) where {RST}
-    buffer = parent(ds)
+function _decode_whole!(sink, scratch, ds::CDFDataset, jobs, compression)
+    buf = CDFBuffer(ds)
     rb = sink.record_bytes
     direct = _direct(sink)
     sizes = map(((e, _),) -> length(e) * rb, jobs)
@@ -354,9 +354,9 @@ function _decode_whole!(sink, scratch, ds::CDFDataset{RST}, jobs, compression) w
     GC.@preserve scratch begin
         out = direct ? sink.dest : pointer(scratch)
         if length(jobs) == 1
-            load_cvvr_data!(out + only(offsets), buffer, jobs[1][1].offset, only(sizes), RST, compression)
+            load_cvvr_data!(out + only(offsets), buf, jobs[1][1].offset, only(sizes), compression)
         else
-            load_cvvr_group!(buffer, map(((e, _), o, n) -> (out + o, e.offset, n), jobs, offsets, sizes), RST)
+            load_cvvr_group!(buf, map(((e, _), o, n) -> (out + o, e.offset, n), jobs, offsets, sizes))
         end
         for ((e, rec), o, n) in zip(jobs, offsets, sizes)
             direct ? _byte_swap!(out + o, out + o, n, sink.swap) : _store!(sink, rec, out + o, length(e))
@@ -373,21 +373,22 @@ function _read_entry!(sink, scratch, ds, e::VVREntry, rec_first, rec_last, compr
 end
 
 # Records `lo:hi` of `e` into the output, `rec` records in.
-function _read_span!(sink, scratch, ds::CDFDataset{RST}, e::VVREntry, lo, hi, rec, compression) where {RST}
-    buffer = parent(ds)
+function _read_span!(sink, scratch, ds::CDFDataset, e::VVREntry, lo, hi, rec, compression)
+    buf = CDFBuffer(ds)
+    bytes = buf.bytes
     rb = sink.record_bytes
     skip = (lo - e.first) * rb
     if !e.compressed
         nrec = hi - lo + 1
-        pos = _after_header(e.offset, RST) + skip
-        checkbounds(buffer, pos:(pos + nrec * rb - 1))
-        GC.@preserve buffer _store!(sink, rec, pointer(buffer, pos), nrec)
+        pos = _after_header(buf, e.offset) + skip
+        checkbounds(bytes, pos:(pos + nrec * rb - 1))
+        GC.@preserve bytes _store!(sink, rec, pointer(bytes, pos), nrec)
     elseif _whole_compressed(e, lo, hi)
         _decode_whole!(sink, scratch, ds, ((e, rec),), compression)
     else
         block = cached_block!(BLOCK_CACHE, (dataset_id(ds), e.offset)) do
             b = Vector{UInt8}(undef, length(e) * rb)
-            GC.@preserve b load_cvvr_data!(pointer(b), buffer, e.offset, length(b), RST, compression)
+            GC.@preserve b load_cvvr_data!(pointer(b), buf, e.offset, length(b), compression)
             b
         end
         GC.@preserve block _store!(sink, rec, pointer(block, skip + 1), hi - lo + 1)
@@ -395,14 +396,14 @@ function _read_span!(sink, scratch, ds::CDFDataset{RST}, e::VVREntry, lo, hi, re
     return
 end
 
-function collect_vxr_entries!(entries::Vector{VVREntry}, src, offset, ::Type{FieldSizeT}) where {FieldSizeT}
+function collect_vxr_entries!(entries::Vector{VVREntry}, src::CDFBuffer, offset)
     while offset != 0
-        vxr = VXR{FieldSizeT}(src, offset)
+        vxr = VXR(src, offset)
         for (first, last, leaf_offset) in vxr
-            record_type = get_record_type(src, leaf_offset, FieldSizeT)
+            record_type = get_record_type(src, leaf_offset)
             @assert record_type in (VVR_, CVVR_, VXR_)
             if record_type == VXR_
-                collect_vxr_entries!(entries, src, leaf_offset, FieldSizeT)
+                collect_vxr_entries!(entries, src, leaf_offset)
             else
                 last >= first || throw(ArgumentError("VXR entry ends at record $last before its first record $first"))
                 push!(entries, VVREntry(Int(first) + 1, Int(last) + 1, leaf_offset, record_type == CVVR_))
@@ -413,11 +414,10 @@ function collect_vxr_entries!(entries::Vector{VVREntry}, src, offset, ::Type{Fie
     return entries
 end
 
-function variable_compression(vdr::VDR{FieldSizeT}, cdf) where {FieldSizeT}
+function variable_compression(vdr::VDR, cdf)
     offset_value = Int(vdr.cpr_or_spr_offset)
     if is_compressed(vdr) && offset_value != 0
-        buffer = parent(cdf)
-        cpr = CPR(buffer, offset_value, FieldSizeT)
+        cpr = CPR(CDFBuffer(cdf), offset_value)
         return CompressionType(cpr.compression_type)
     end
     return NoCompression

@@ -41,11 +41,11 @@ end
 
 const RecordIndex = Dict{Int,Tuple{Vector{VVREntry},CompressionType}}
 
-struct CDFDataset{FST}
+struct CDFDataset{RS}
     filename::String
-    cdr::CDR{FST}
-    gdr::GDR{FST}
-    buffer::Vector{UInt8}
+    cdr::CDR{RS}
+    gdr::GDR{RS}
+    buffer::CDFBuffer{RS}
     owned::Bool
     compression::CompressionType
     id::Int
@@ -53,10 +53,10 @@ struct CDFDataset{FST}
     record_index_lock::ReentrantLock
 end
 
-Base.parent(cdf::CDFDataset) = getfield(cdf, :buffer)
+Base.parent(cdf::CDFDataset) = CDFBuffer(cdf).bytes
 GDR(cdf::CDFDataset) = getfield(cdf, :gdr)
 filename(cdf::CDFDataset) = getfield(cdf, :filename)
-recordsize_type(::CDFDataset{RS}) where {RS} = RS
+CDFBuffer(cdf::CDFDataset) = getfield(cdf, :buffer)
 dataset_id(cdf::CDFDataset) = getfield(cdf, :id)
 
 """
@@ -86,25 +86,25 @@ function _open(fname, buffer::Vector{UInt8}, owned::Bool)
     magic_bytes = length(buffer) >= 4 ? read_be(buffer, 1, UInt32) : nothing
     magic_bytes in (0xCDF30001, 0xCDF26002, 0x0000FFFF) || throw(ArgumentError("not a CDF file: $fname"))
     try
-        return magic_bytes == 0xCDF30001 ? CDFDataset{Int64}(fname, buffer, owned) :
-            CDFDataset{Int32}(fname, buffer, owned)
+        return magic_bytes == 0xCDF30001 ? CDFDataset(fname, CDFBuffer{Int64}(buffer), owned) :
+            CDFDataset(fname, CDFBuffer{Int32}(buffer), owned)
     catch e
         e isa BoundsError || rethrow()
         throw(ArgumentError("truncated or corrupt CDF file: $fname"))
     end
 end
 
-function CDFDataset{FST}(fname, buffer, owned) where {FST}
+function CDFDataset(fname, buf::CDFBuffer{RS}, owned) where {RS}
     compression = NoCompression
-    if is_compressed(read_be(buffer, 5, UInt32))
-        compressed = buffer
-        buffer, compression = decompress_bytes(buffer, FST)
+    if is_compressed(read_be(buf.bytes, 5, UInt32))
+        compressed = buf.bytes
+        buf, compression = decompress_bytes(buf)
         owned && finalize(compressed)
         owned = true
     end
-    cdr = CDR{FST}(buffer, 8)
-    gdr = GDR{FST}(buffer, Int(cdr.gdr_offset))
-    return CDFDataset{FST}(fname, cdr, gdr, buffer, owned, compression, Threads.atomic_add!(DATASET_IDS, 1), RecordIndex(), ReentrantLock())
+    cdr = CDR(buf, 8)
+    gdr = GDR(buf, Int(cdr.gdr_offset))
+    return CDFDataset(fname, cdr, gdr, buf, owned, compression, Threads.atomic_add!(DATASET_IDS, 1), RecordIndex(), ReentrantLock())
 end
 
 function Base.close(cdf::CDFDataset)
@@ -125,7 +125,7 @@ majority(cdf::CDFDataset) = majority(cdf.cdr)
     name in fieldnames(CDFDataset) && return getfield(cdf, name)
     name === :version && return version(getfield(cdf, :cdr))
     name === :majority && return majority(cdf)
-    name === :adr && return ADR{recordsize_type(cdf)}(parent(cdf), GDR(cdf).ADRhead)
+    name === :adr && return ADR(CDFBuffer(cdf), GDR(cdf).ADRhead)
     name === :attrib && return attrib(cdf)
     throw(ArgumentError("Unknown property $name"))
 end
@@ -134,19 +134,14 @@ end
 _vdr_pad(::CDFDataset{Int64}) = 0
 _vdr_pad(cdf::CDFDataset) = (cdr = cdf.cdr; cdr.version == 2 && cdr.release < 5 ? 128 : 0)
 
-_vdr_at(cdf::CDFDataset{FST}, offset::Int) where {FST} = VDR{FST}(parent(cdf), offset, _vdr_pad(cdf))
-
-# Name is the first variable-width field of a VDR; everything before it is fixed size.
-_vdr_name_pos(offset, pad, ::Type{FST}) where {FST} = offset + 45 + 5 * sizeof(FST) + pad
-vdr_name(buffer, offset, pad, ::Type{FST}) where {FST} = readname(buffer, _vdr_name_pos(offset, pad, FST), FST)
 # r-variables are chained first, then z-variables
 vdr_heads(cdf::CDFDataset) = (GDR(cdf).rVDRhead, GDR(cdf).zVDRhead)
 
-function find_vdr(cdf::CDFDataset{FST}, var_name::String) where {FST}
-    buffer = parent(cdf)
+function find_vdr(cdf::CDFDataset, var_name::String)
+    buf = CDFBuffer(cdf)
     pad = _vdr_pad(cdf)
-    for head in vdr_heads(cdf), offset in OffsetsIterator{FST}(buffer, head)
-        name_equals(buffer, _vdr_name_pos(offset, pad, FST), var_name, FST) && return _vdr_at(cdf, offset)
+    for head in vdr_heads(cdf), offset in OffsetsIterator(buf, head)
+        name_equals(buf, _vdr_name_pos(buf, offset, pad), var_name) && return VDR(buf, offset, pad)
     end
     return nothing
 end
@@ -179,13 +174,13 @@ end
 
 Base.length(cdf::CDFDataset) = Int(GDR(cdf).NrVars + GDR(cdf).NzVars)
 
-function Base.keys(cdf::CDFDataset{FST}) where {FST}
-    buffer = parent(cdf)
+function Base.keys(cdf::CDFDataset)
+    buf = CDFBuffer(cdf)
     varnames = Vector{String}(undef, length(cdf))
     pad = _vdr_pad(cdf)
     i = 1
-    for head in vdr_heads(cdf), offset in OffsetsIterator{FST}(buffer, head)
-        varnames[i] = vdr_name(buffer, offset, pad, FST)
+    for head in vdr_heads(cdf), offset in OffsetsIterator(buf, head)
+        varnames[i] = vdr_name(buf, offset, pad)
         i += 1
     end
     return varnames
@@ -194,16 +189,16 @@ end
 Base.haskey(cdf::CDFDataset, var_name::String) = !isnothing(find_vdr(cdf, var_name))
 
 # Walk the rVDR then zVDR chain directly; state = (offset, still_in_r_chain)
-function Base.iterate(cdf::CDFDataset{FST}, state = (Int(GDR(cdf).rVDRhead), true)) where {FST}
+function Base.iterate(cdf::CDFDataset, state = (Int(GDR(cdf).rVDRhead), true))
     offset, in_rchain = state
     if offset == 0
         in_rchain || return nothing
         offset, in_rchain = Int(GDR(cdf).zVDRhead), false
         offset == 0 && return nothing
     end
-    buffer = parent(cdf)
-    var = _variable(cdf, vdr_name(buffer, offset, _vdr_pad(cdf), FST), _vdr_at(cdf, offset))
-    return (var, (next_record_offset(buffer, offset, FST), in_rchain))
+    buf, pad = CDFBuffer(cdf), _vdr_pad(cdf)
+    var = _variable(cdf, vdr_name(buf, offset, pad), VDR(buf, offset, pad))
+    return (var, (next_record_offset(buf, offset), in_rchain))
 end
 
 function Base.show(io::IO, m::MIME"text/plain", cdf::CDFDataset)
@@ -223,5 +218,4 @@ function Base.show(io::IO, m::MIME"text/plain", cdf::CDFDataset)
     return
 end
 
-OffsetsIterator(cdf::CDFDataset) =
-    OffsetsIterator{recordsize_type(cdf)}(cdf.buffer, cdf.gdr.ADRhead)
+OffsetsIterator(cdf::CDFDataset) = OffsetsIterator(CDFBuffer(cdf), GDR(cdf).ADRhead)

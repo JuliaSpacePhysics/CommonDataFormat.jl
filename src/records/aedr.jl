@@ -6,9 +6,9 @@
 Attribute g/r Entry Descriptor Record.
 Describes a global entry (for global attributes) or rVariable entry (for variable attributes).
 """
-struct AEDR{FST, A}
+struct AEDR{RS, A}
     # header::Header
-    AEDRnext::FST     # Offset to next AEDR in chain
+    AEDRnext::RS     # Offset to next AEDR in chain
     AttrNum::Int32      # Attribute number
     CDFDataType::Int32     # CDF data type of the entry
     Num::Int32          # Entry number
@@ -21,20 +21,20 @@ struct AEDR{FST, A}
     Value::A            # This consists of the number of elements (specified by the NumElems field) of the data type (specified by the DataType field). This can be thought of as a 1-dimensional array of values (stored contiguously). The size of this field is the product of the number of elements and the size in bytes of each element.
 end
 
-aedr_num(buffer, offset, ::Type{RecordSizeType}) where {RecordSizeType} =
-    read_be(buffer, offset + 13 + 2 * sizeof(RecordSizeType), Int32)
+aedr_num(buf::CDFBuffer{RS}, offset) where {RS} =
+    read_be(buf.bytes, offset + 13 + 2 * sizeof(RS), Int32)
 
 # (data type, number of elements, position of the value)
-function aedr_value(buffer, offset, ::Type{RecordSizeType}) where {RecordSizeType}
-    base = offset + 2 * sizeof(RecordSizeType)
-    return read_be(buffer, base + 9, Int32), read_be(buffer, base + 17, Int32), base + 41
+function aedr_value(buf::CDFBuffer{RS}, offset) where {RS}
+    base = offset + 2 * sizeof(RS)
+    return read_be(buf.bytes, base + 9, Int32), read_be(buf.bytes, base + 17, Int32), base + 41
 end
 
-function load_aedr_data(buffer::Vector{UInt8}, offset, ::Type{RecordSizeType}, needs_byte_swap) where {RecordSizeType}
-    datatype, NumElems, pos = aedr_value(buffer, offset, RecordSizeType)
+function load_aedr_data(buf::CDFBuffer, offset, needs_byte_swap)
+    datatype, NumElems, pos = aedr_value(buf, offset)
     return with_eltype(datatype) do T
-        T === String ? load_char_data(buffer, pos, NumElems) :
-            load_attribute_data(T, buffer, pos, NumElems, needs_byte_swap)
+        T === String ? load_char_data(buf.bytes, pos, NumElems) :
+            load_attribute_data(T, buf.bytes, pos, NumElems, needs_byte_swap)
     end
 end
 

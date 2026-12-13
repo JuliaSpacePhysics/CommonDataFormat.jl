@@ -3,12 +3,12 @@
 """
 Variable Descriptor Record (VDR) - describes a single r- or z-variable.
 """
-struct VDR{FST} <: Record
-    vdr_next::FST     # Offset to next VDR in chain
+struct VDR{RS} <: Record
+    vdr_next::RS     # Offset to next VDR in chain
     data_type::Int32    # CDF data type
     max_rec::Int32       # Maximum record number (-1 if none)
-    vxr_head::FST     # Variable indeX Record head
-    vxr_tail::FST     # Variable indeX Record tail
+    vxr_head::RS     # Variable indeX Record head
+    vxr_tail::RS     # Variable indeX Record tail
     flags::Int32        # Variable flags
     s_records::Int32    # Sparse records flag
     rfu_b::RInt32        # Reserved field B
@@ -16,7 +16,7 @@ struct VDR{FST} <: Record
     rfu_f::RInt32        # Reserved field F
     num_elems::Int32    # Number of elements (for strings)
     num::Int32          # Variable number (r- and z-variables are numbered independently)
-    cpr_or_spr_offset::FST  # Compression/Sparseness Parameters Record offset
+    cpr_or_spr_offset::RS  # Compression/Sparseness Parameters Record offset
     # blocking_factor::Int32
     # name::S         # Variable name
     zvar::Bool
@@ -24,32 +24,29 @@ struct VDR{FST} <: Record
     pos::Int          # zDimSizes (z) / DimVarys (r)
 end
 
-# zNumDims (zVDRs) / DimVarys (rVDRs) start right after the fixed-width name field.
-_after_name(offset, ::Type{FieldSizeT}) where {FieldSizeT} = FieldSizeT == Int64 ? offset + 341 : offset + 129
+# Name is the first variable-width field of a VDR; everything before it is fixed size.
+_vdr_name_pos(::CDFBuffer{RS}, offset, pad) where {RS} = offset + 45 + 5 * sizeof(RS) + pad
+vdr_name(buf::CDFBuffer, offset, pad) = readname(buf, _vdr_name_pos(buf, offset, pad))
 
-"""
-    VDR{FieldSizeT}(buffer, offset, pad = 0)
-
-Load a z- or r-Variable Descriptor Record from the buffer at the specified offset.
-"""
-@inline function VDR{FieldSizeT}(buffer::Vector{UInt8}, offset, pad = 0) where {FieldSizeT}
-    record_type = get_record_type(buffer, offset, FieldSizeT)
+# Not @inline: forced into find_vdr's chain walk, it bloats that loop's IR about 3x.
+function VDR(buf::CDFBuffer{RS}, offset, pad = 0) where {RS}
+    record_type = get_record_type(buf, offset)
     @assert record_type in (8, 3)
     zvar = record_type == 8
-    head, pos = read_be_fields(buffer, _after_header(offset, FieldSizeT), VDR{FieldSizeT}, Val(1:10))
-    tail, _ = read_be_fields(buffer, pos + pad, VDR{FieldSizeT}, Val(11:13))
+    head, pos = read_be_fields(buf.bytes, _after_header(buf, offset), VDR{RS}, Val(1:10))
+    tail, _ = read_be_fields(buf.bytes, pos + pad, VDR{RS}, Val(11:13))
     fields = (head..., tail...)
-    after_name = _after_name(offset, FieldSizeT) + pad
-    zvar || return VDR{FieldSizeT}(fields..., false, Int32(0), after_name)
-    z_num_dims, pos = read_be_i(buffer, after_name, Int32)
-    return VDR{FieldSizeT}(fields..., true, z_num_dims, pos)
+    after_name = _vdr_name_pos(buf, offset, pad) + _name_width(buf)
+    zvar || return VDR{RS}(fields..., false, Int32(0), after_name)
+    z_num_dims, pos = read_be_i(buf.bytes, after_name, Int32)
+    return VDR{RS}(fields..., true, z_num_dims, pos)
 end
 
 # (declared dim count, position of their sizes, position of their DimVarys)
-function _dim_layout(vdr::VDR{FST}, cdf) where {FST}
+function _dim_layout(vdr::VDR{RS}, cdf) where {RS}
     vdr.zvar && return Int(vdr.num_dims), vdr.pos, vdr.pos + 4 * Int(vdr.num_dims)
     gdr = GDR(cdf)
-    return Int(gdr.r_num_dims), gdr.pos + sizeof(FST) + 3 * sizeof(Int32), vdr.pos
+    return Int(gdr.r_num_dims), gdr.pos + sizeof(RS) + 3 * sizeof(Int32), vdr.pos
 end
 
 # PadValue (one element, file encoding) trails DimVarys; without one, the NASA library's default.
@@ -121,8 +118,8 @@ end
 # 1 Whether or not a pad value is specified for this variable. Set indicates that a pad value has been specified. Clear indicates that a pad value has not been specified. The PadValue field described below is only present if a pad value has been specified.
 # 2 Whether or not a compression method might be applied to this variable data. Set indicates that a compression is chosen by the user and the data might be compressed, depending on the data size and content. If the compressed data becomes larger than its uncompressed data, no compression is applied and the data are stored as uncompressed, even the compression bit is set. The compressed data is stored in Compressed Variable Value Record (CVVR) while uncompressed data go into Variable Value Record (VVR). Clear indicates that a compression will not be used. The CPRorSPRoffset field provides the offset of the Compressed Parameters Record if this compression bit is set and the compression used.
 
-function read_vvrs(vdr::VDR{FieldSizeT}, cdf) where {FieldSizeT}
-    return collect_vxr_entries!(VVREntry[], parent(cdf), Int(vdr.vxr_head), FieldSizeT)
+function read_vvrs(vdr::VDR, cdf)
+    return collect_vxr_entries!(VVREntry[], CDFBuffer(cdf), Int(vdr.vxr_head))
 end
 
 is_record_varying(vdr) = !is_nrv(vdr)
